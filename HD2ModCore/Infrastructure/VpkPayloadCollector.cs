@@ -124,10 +124,16 @@ public static class VpkPayloadCollector
 
 			foreach (var patch in report.Patches)
 			{
-				if (string.IsNullOrWhiteSpace(patch.MaterialPatch)) continue;
-				if (!TryFindInSourceDirectory(produced, patch.Name, patch.MaterialPatch!, out var materialPath)) continue;
-				if (!seen.Add(materialPath)) continue;
-				ordered.Add((materialPath, false));
+				// 一个来源可以出多个材质 patch（材质预设：第 0 个是基底，其余是各族的增量）。
+				// **顺序就是族顺序**，不能按文件名重排 —— 部署时"后写的覆盖同 id 的内容"，
+				// 顺序变了就等于换了语义。
+				foreach (var materialPatch in patch.AllMaterialPatches)
+				{
+					if (string.IsNullOrWhiteSpace(materialPatch)) continue;
+					if (!TryFindInSourceDirectory(produced, patch.Name, materialPatch, out var materialPath)) continue;
+					if (!seen.Add(materialPath)) continue;
+					ordered.Add((materialPath, false));
+				}
 			}
 		}
 
@@ -242,6 +248,23 @@ public static class VpkPayloadCollector
 					if (string.IsNullOrWhiteSpace(fileName)) continue;
 					if (!mappings.TryGetValue(directoryKey + "|" + fileName, out var rewritten)) continue;
 					entry[field] = rewritten;
+				}
+
+				// ⚠️ **`materialPatches` 数组也要一起改。**
+				// 它是"这个来源出了哪几份材质 patch"的权威列表（材质预设：一个预设一份）。
+				// 只改单值的 `materialPatch`，平铺之后报告就自相矛盾 —— 实测 2026-11-28：
+				// `materialPatch=patch_11` 而 `materialPatches` 还是 `patch_0..patch_9`，
+				// 于是 `patches.json` 按文件名匹配全部错位，材质选项名塌成「模型内置材质」。
+				if (entry["materialPatches"] is System.Text.Json.Nodes.JsonArray materialPatches)
+				{
+					for (var index = 0; index < materialPatches.Count; index++)
+					{
+						if (materialPatches[index] is not System.Text.Json.Nodes.JsonValue patchNode) continue;
+						var fileName = patchNode.GetValue<string>();
+						if (string.IsNullOrWhiteSpace(fileName)) continue;
+						if (!mappings.TryGetValue(directoryKey + "|" + fileName, out var rewritten)) continue;
+						materialPatches[index] = rewritten;
+					}
 				}
 			}
 

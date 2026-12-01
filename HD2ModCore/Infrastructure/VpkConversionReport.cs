@@ -78,7 +78,29 @@ public sealed record VpkConversionPatchSummary(
 	/// </summary>
 	IReadOnlyList<ulong>? EmittedMaterialIds = null,
 	/// <summary>同上，贴图 id（<c>textureDetails[].emitted == true</c>）。</summary>
-	IReadOnlyList<ulong>? EmittedTextureIds = null);
+	IReadOnlyList<ulong>? EmittedTextureIds = null,
+	/// <summary>
+	/// 这个来源产出的**全部**材质 patch（一个材质预设一个）。
+	/// <para>
+	/// 第 0 项是**基底**：装全部槽位材质，其余只装本族换掉的槽 —— 所以基底必须一直启用。
+	/// 旧产物只有一份，读 <c>materialPatch</c> 单值时这里正好一项。
+	/// </para>
+	/// </summary>
+	IReadOnlyList<string>? MaterialPatches = null,
+	/// <summary>
+	/// 与 <see cref="MaterialPatches"/> **一一对应**的预设名（派生自包内目录，如 <c>white</c>）。
+	/// 派生不出来时该位是空字符串 —— 那就在界面上显示"预设 N"。
+	/// <para>旧产物没有这个字段，读出来是 <c>null</c>。</para>
+	/// </summary>
+	IReadOnlyList<string>? MaterialPresetNames = null)
+{
+	/// <summary>这个来源有几个材质 patch（0 = 它不出材质）。</summary>
+	public int MaterialPatchCount => MaterialPatches?.Count ?? (MaterialPatch is null ? 0 : 1);
+
+	/// <summary>逐个材质 patch 文件名；<see cref="MaterialPatch"/> 为旧读方保留。</summary>
+	public IReadOnlyList<string> AllMaterialPatches =>
+		MaterialPatches ?? (MaterialPatch is null ? [] : [MaterialPatch]);
+}
 
 /// <summary>
 /// Mod 目录里 <c>vpk2patch.json</c> 的可读投影。
@@ -279,7 +301,9 @@ public sealed record VpkConversionReport(
 				ReadString(patch, "unitPatch"),
 				ReadString(patch, "materialPatch"),
 				ReadEmittedIds(patch, "materialDetails", "material"),
-				ReadEmittedIds(patch, "textureDetails", "texture")));
+				ReadEmittedIds(patch, "textureDetails", "texture"),
+				ReadStringList(patch, "materialPatches"),
+				ReadAlignedStrings(patch, "materialPresetNames")));
 		}
 
 		return items;
@@ -324,6 +348,43 @@ public sealed record VpkConversionReport(
 			ReadString(conversion, "cutout"),
 			ReadDouble(conversion, "albedoFactor"),
 			ReadBool(conversion, "normalFlipY"));
+	}
+
+	/// <summary>
+	/// 读一个**按下标对齐**的字符串数组：空串保留占位，缺项填空串。
+	/// <para>
+	/// ⚠️ 不能复用 <see cref="ReadStringList"/> —— 那个会**丢掉空串**。`materialPresetNames`
+	/// 与 `materialPatches` 是逐位对应的，第 0 个（基底）的名字天然是空串；丢掉它之后
+	/// 所有名字整体错位一格（实测 2026-11-28：「衣服颜色 2」跑到了第 1 个变体上，
+	/// 用户看到的就是"名字全错位"）。
+	/// </para>
+	/// </summary>
+	private static IReadOnlyList<string>? ReadAlignedStrings(JsonElement element, string name)
+	{
+		if (!element.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.Array)
+			return null;
+
+		var items = new List<string>();
+		foreach (var item in value.EnumerateArray())
+			items.Add(item.ValueKind == JsonValueKind.String ? item.GetString() ?? string.Empty : string.Empty);
+
+		return items.Count == 0 ? null : items;
+	}
+
+	/// <summary>读一个字符串数组字段；缺失 / 类型不对 / 全是空串时返回 <c>null</c>（= 旧产物没有这个字段）。</summary>
+	private static IReadOnlyList<string>? ReadStringList(JsonElement element, string name)
+	{
+		if (!element.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.Array)
+			return null;
+
+		var items = new List<string>();
+		foreach (var item in value.EnumerateArray())
+		{
+			if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } text)
+				items.Add(text);
+		}
+
+		return items.Count == 0 ? null : items;
 	}
 
 	private static string? ReadString(JsonElement element, string name)

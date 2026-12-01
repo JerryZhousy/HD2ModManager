@@ -49,8 +49,40 @@ public static class SourceModelReader
 	// 材质**目录**表：引擎按这张表的顺序找 materials/<目录>/<名字>.vmt，第一个存在的胜出。
 	private const int CdTextureCountOffset = 212;
 	private const int CdTextureOffsetOffset = 216;
+	// skin family（材质预设）表：numskinref / numskinfamilies / skinindex。
+	//
+	// ⚠️ 这三个 int 长期被跳过（216 → 232），于是"一个包里装多套材质"这件事在我们这边
+	// 完全看不见：只按**槽位**取材质名，等于永远只认默认族（第 0 族）。
+	// 实测三份 L4D2 包（樱羽艾玛 / 橘雪莉 / 二阶堂希罗）都是 numskinfamilies = 4，
+	// 材质包里按 preset 分目录存着另外三套 —— 它们进得包、选不到，就是"缺材质"的真身。
+	private const int SkinRefCountOffset = 220;
+	private const int SkinFamilyCountOffset = 224;
+	private const int SkinIndexOffset = 228;
 	private const int BodyPartCountOffset = 232;
 	private const int BodyPartOffsetOffset = 236;
+	// mdl 的 KeyValues 块（`mdlkeyvalue { … }`）：+312 = 块在文件里的绝对偏移，+316 = 长度（含结尾 NUL）。
+	//
+	// L4N 用这个块补上"族表本身没有的东西"，其中 `neko_material_group` 就是游戏里那几行
+	// 材质选项的**名字**。实测三个包/两个版本：+312/+316 都对得上，块是 UTF-8 文本。
+	private const int KeyValueOffsetOffset = 312;
+	private const int KeyValueLengthOffset = 316;
+	private const int MaxKeyValueLength = 256 * 1024;
+
+	/// <summary>KeyValues 块的兜底解码器（GBK 936）；拿不到时退回单字节直通，绝不把整块判死。</summary>
+	private static readonly Encoding FallbackKeyValueEncoding = CreateFallbackKeyValueEncoding();
+
+	private static Encoding CreateFallbackKeyValueEncoding()
+	{
+		try
+		{
+			Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+			return Encoding.GetEncoding(936);
+		}
+		catch (Exception)
+		{
+			return Encoding.Latin1;
+		}
+	}
 
 	/// <summary><c>STUDIO_PROC_JIGGLE</c>：<c>proctype</c> 取这个值表示该骨挂了弹簧参数。</summary>
 	private const int ProcedureTypeJiggle = 5;
@@ -64,6 +96,8 @@ public static class SourceModelReader
 	private const int MaxMeshCountPerModel = 4096;
 	private const int MaxTextureCount = 4096;
 	private const int MaxCdTextureCount = 256;
+	/// <summary>材质预设的族数上限。真实包是 1~4 族，64 已经宽得离谱，只用来挡坏文件。</summary>
+	private const int MaxSkinFamilyCount = 64;
 	private const int VertexStride = 48;
 
 	public static SourceModelDocument Read(byte[] mdl)
@@ -110,12 +144,325 @@ public static class SourceModelReader
 		var materials = ReadMaterialPaths(mdl, diagnostics);
 		var materialRefs = ReadMaterialRefs(mdl, materials, diagnostics);
 		var bodyParts = ReadBodyParts(mdl, diagnostics);
+		var (skinRefCount, skinFamilies) = ReadSkinFamilies(mdl, materials, diagnostics);
+		var materialGroups = ReadMaterialGroups(mdl, diagnostics);
 
 		return new SourceModelDocument(version, name, checksum, bones, bodyParts, materials, diagnostics)
 		{
 			MaterialRefs = materialRefs,
 			MaterialFolders = ReadCdTextures(mdl, diagnostics),
+			SkinRefCount = skinRefCount,
+			SkinFamilies = skinFamilies,
+			MaterialGroups = materialGroups,
 		};
+	}
+
+	/// <summary>
+	/// 读 mdl 的 KeyValues 块，取出 L4N 的 <c>neko_material_group</c>（材质预设分组名）。
+	/// <para>
+	/// <b>为什么值得单独读。</b>族表（<c>skinindex</c>）只有下标，没有名字 —— 游戏里那几行选项叫
+	/// "衣服颜色 1/2""头发颜色 1/2"，名字就在这个块里。实测恋星milfy 有四个组（各占两族）；
+	/// 而三份 L4N 包只写了 <c>left4neko { name }</c>，没有分组 ⇒ 那边的族是匿名的（调用方据此退回目录名）。
+	/// </para>
+	/// <para>
+	/// 整个块是纯文本，格式是 Valve KeyValues（裸值、引号串、花括号）。解析失败一律返回空表并记诊断，
+	/// 绝不猜：名字错了只是难看，名字**接错行**会把 A 配色标成 B。
+	/// </para>
+	/// </summary>
+	private static IReadOnlyList<SourceMaterialGroup> ReadMaterialGroups(
+		byte[] mdl,
+		List<SourceModelDiagnostic> diagnostics)
+	{
+		var offset = BinaryPrimitives.ReadInt32LittleEndian(mdl.AsSpan(KeyValueOffsetOffset));
+		var length = BinaryPrimitives.ReadInt32LittleEndian(mdl.AsSpan(KeyValueLengthOffset));
+		if (offset <= 0 || length <= 1)
+			return [];
+		if (offset + length > mdl.Length || length > MaxKeyValueLength)
+		{
+			diagnostics.Add(new SourceModelDiagnostic(
+				"KeyValueBlockUnreadable",
+				$"mdl 的 KeyValues 块越界（offset={offset} length={length}，文件 {mdl.Length} 字节），"
+				+ "已忽略；材质预设这一侧不会有名字。"));
+			return [];
+		}
+
+		var text = DecodeKeyValueText(mdl.AsSpan(offset, length - 1));
+		// 省掉整套解析：绝大多数模组根本没有这个条目。
+		if (text.IndexOf("neko_material_group", StringComparison.OrdinalIgnoreCase) < 0)
+			return [];
+
+		KeyValueBlock root;
+		try
+		{
+			root = ParseKeyValueBlock(text);
+		}
+		catch (FormatException exception)
+		{
+			diagnostics.Add(new SourceModelDiagnostic(
+				"KeyValueBlockUnreadable", $"mdl 的 KeyValues 块解析失败，材质预设名字取不到：{exception.Message}"));
+			return [];
+		}
+
+		var groups = new List<SourceMaterialGroup>();
+		foreach (var block in FindBlocks(root, "neko_material_group"))
+		{
+			foreach (var (name, entry) in block.Children)
+			{
+				var first = int.TryParse(entry.Values.GetValueOrDefault("i"), out var start) ? start : -1;
+				var count = int.TryParse(entry.Values.GetValueOrDefault("c"), out var size) ? size : 0;
+				if (first < 0 || count <= 0)
+				{
+					diagnostics.Add(new SourceModelDiagnostic(
+						"MaterialGroupInvalid",
+						$"neko_material_group 里的「{name}」缺少可用的 i/c（实测写法是 {{ i 1 c 2 }}），已忽略。"));
+					continue;
+				}
+
+				groups.Add(new SourceMaterialGroup(name, first, count));
+			}
+		}
+
+		return groups;
+	}
+
+	/// <summary>在整棵 KeyValues 树里找指定名字的块（名字不区分大小写，允许出现在任意层）。</summary>
+	private static IEnumerable<KeyValueBlock> FindBlocks(KeyValueBlock root, string name)
+	{
+		foreach (var (childName, child) in root.Children)
+		{
+			if (string.Equals(childName, name, StringComparison.OrdinalIgnoreCase))
+			{
+				yield return child;
+				continue;
+			}
+
+			foreach (var nested in FindBlocks(child, name))
+				yield return nested;
+		}
+	}
+
+	/// <summary>KeyValues 块里的一个 <c>{ … }</c>：裸值进 <see cref="Values"/>，子块进 <see cref="Children"/>。</summary>
+	private sealed class KeyValueBlock
+	{
+		public Dictionary<string, string> Values { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+		public Dictionary<string, KeyValueBlock> Children { get; } = new(StringComparer.OrdinalIgnoreCase);
+	}
+
+	/// <summary>
+	/// 解析 mdl 的 KeyValues 文本。只认"键 值"与"键 { 块 }"两种形态 —— 这个块里就这两种。
+	/// <para>第一个 token 是根键（<c>mdlkeyvalue</c>），返回它下面那个块。</para>
+	/// </summary>
+	private static KeyValueBlock ParseKeyValueBlock(string text)
+	{
+		var tokens = TokenizeKeyValues(text);
+		var index = 0;
+		if (tokens.Count < 2 || tokens[1] != "{")
+			throw new FormatException("第一层不是「名字 + 块」。");
+
+		index = 2;
+		return ParseKeyValueBody(tokens, ref index);
+	}
+
+	private static KeyValueBlock ParseKeyValueBody(List<string> tokens, ref int index)
+	{
+		var block = new KeyValueBlock();
+		while (index < tokens.Count)
+		{
+			var token = tokens[index];
+			if (token == "}")
+			{
+				index++;
+				return block;
+			}
+
+			index++;
+			if (index >= tokens.Count)
+				throw new FormatException($"键 {token} 后面没有值。");
+
+			if (tokens[index] == "{")
+			{
+				index++;
+				block.Children[token] = ParseKeyValueBody(tokens, ref index);
+				continue;
+			}
+
+			block.Values[token] = tokens[index];
+			index++;
+		}
+
+		// 提前结尾（缺右花括号）：能读多少算多少，别把整份丢掉。
+		return block;
+	}
+
+	private static List<string> TokenizeKeyValues(string text)
+	{
+		var tokens = new List<string>();
+		var index = 0;
+		while (index < text.Length)
+		{
+			var current = text[index];
+			if (char.IsWhiteSpace(current))
+			{
+				index++;
+				continue;
+			}
+
+			if (current == '/' && index + 1 < text.Length && text[index + 1] == '/')
+			{
+				while (index < text.Length && text[index] != '\n')
+					index++;
+				continue;
+			}
+
+			if (current is '{' or '}')
+			{
+				tokens.Add(current.ToString());
+				index++;
+				continue;
+			}
+
+			if (current == '"')
+			{
+				index++;
+				var builder = new StringBuilder();
+				while (index < text.Length && text[index] != '"')
+				{
+					if (text[index] == '\\' && index + 1 < text.Length && text[index + 1] == '"')
+					{
+						builder.Append('"');
+						index += 2;
+						continue;
+					}
+
+					builder.Append(text[index]);
+					index++;
+				}
+
+				index++;   // 收尾引号
+				tokens.Add(builder.ToString());
+				continue;
+			}
+
+			var bare = new StringBuilder();
+			while (index < text.Length
+				&& !char.IsWhiteSpace(text[index])
+				&& text[index] is not ('{' or '}' or '"'))
+			{
+				bare.Append(text[index]);
+				index++;
+			}
+
+			if (bare.Length != 0)
+				tokens.Add(bare.ToString());
+		}
+
+		return tokens;
+	}
+
+	/// <summary>KeyValues 块是 UTF-8；个别老工具写 GBK。两种都试，都不行就按替换字符解（不抛）。</summary>
+	private static string DecodeKeyValueText(ReadOnlySpan<byte> raw)
+	{
+		var bytes = raw.ToArray();
+		try
+		{
+			return new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(bytes);
+		}
+		catch (DecoderFallbackException)
+		{
+			return FallbackKeyValueEncoding.GetString(bytes);
+		}
+	}
+
+	/// <summary>
+	/// 读 skin family（材质预设）表：<c>numskinref</c> / <c>numskinfamilies</c> / <c>skinindex</c>。
+	/// <para>
+	/// <b>为什么要读它。</b>这是"一个材质 VPK 里装着几套互斥材质"的唯一权威答案。作者把 4 套配色
+	/// 打进同一个包，模型靠 <c>m_nSkin</c> 选其中一套；不读这张表，我们就只能看到默认族那一套，
+	/// 另外三套变成"带了但没人引用"的死重量。
+	/// </para>
+	/// <para>
+	/// <b>读不出来一律不猜。</b>表头自相矛盾（槽数与材质名数不一致）、越界、族数离谱时，
+	/// 只记诊断并把族表交空 —— 调用方据此退回"一个包一个材质 patch"的旧行为，
+	/// 而不是拿半张表去拆包（那种错的后果是材质互相串味，且查不出来）。
+	/// </para>
+	/// </summary>
+	private static (int SkinRefCount, IReadOnlyList<SourceSkinFamily> Families) ReadSkinFamilies(
+		byte[] mdl,
+		IReadOnlyList<string> materials,
+		List<SourceModelDiagnostic> diagnostics)
+	{
+		var skinRefCount = BinaryPrimitives.ReadInt32LittleEndian(mdl.AsSpan(SkinRefCountOffset));
+		var familyCount = BinaryPrimitives.ReadInt32LittleEndian(mdl.AsSpan(SkinFamilyCountOffset));
+		var indexOffset = BinaryPrimitives.ReadInt32LittleEndian(mdl.AsSpan(SkinIndexOffset));
+
+		// 没有这张表：绝大多数模型是这种（numskinfamilies 为 0 或 1）。不是问题，不记诊断。
+		if (familyCount <= 0)
+			return (0, []);
+
+		if (familyCount > MaxSkinFamilyCount)
+		{
+			diagnostics.Add(new SourceModelDiagnostic(
+				"SkinFamilyCountInvalid", $"材质预设族数异常：{familyCount}（上限 {MaxSkinFamilyCount}），已忽略这张表。"));
+			return (0, []);
+		}
+
+		if (skinRefCount <= 0 || skinRefCount > MaxTextureCount)
+		{
+			diagnostics.Add(new SourceModelDiagnostic(
+				"SkinTableUnreadable", $"材质预设的槽位数异常：{skinRefCount}，已忽略这张表。"));
+			return (0, []);
+		}
+
+		var tableLength = (long)familyCount * skinRefCount * sizeof(ushort);
+		if (indexOffset <= 0 || indexOffset + tableLength > mdl.Length)
+		{
+			diagnostics.Add(new SourceModelDiagnostic(
+				"SkinTableUnreadable",
+				$"材质预设表越界：offset={indexOffset} 长度={tableLength}（文件 {mdl.Length} 字节），已忽略这张表。"));
+			return (0, []);
+		}
+
+		// 槽位数与材质名数不一致 ⇒ 下标映射随时会错位。仍然把表交出去（它确实是文件里的数据），
+		// 但 HasMaterialPresets 会因此为 false，调用方不会拿它拆包。
+		if (skinRefCount != materials.Count)
+		{
+			diagnostics.Add(new SourceModelDiagnostic(
+				"SkinRefCountMismatch",
+				$"材质预设槽位数（{skinRefCount}）与材质名数（{materials.Count}）不一致；"
+				+ "这张表不能用来判定材质变体。"));
+		}
+
+		var families = new List<SourceSkinFamily>(familyCount);
+		var outOfRange = 0;
+		for (var family = 0; family < familyCount; family++)
+		{
+			var names = new string[skinRefCount];
+			for (var slot = 0; slot < skinRefCount; slot++)
+			{
+				var at = indexOffset + (((family * skinRefCount) + slot) * sizeof(ushort));
+				var materialIndex = BinaryPrimitives.ReadUInt16LittleEndian(mdl.AsSpan(at));
+				if (materialIndex < materials.Count)
+					names[slot] = materials[materialIndex];
+				else
+				{
+					// 空字符串 = "这族的这个槽没有材质"，与"和默认族一样"是两件事。
+					names[slot] = string.Empty;
+					outOfRange++;
+				}
+			}
+
+			families.Add(new SourceSkinFamily(family, names));
+		}
+
+		if (outOfRange != 0)
+		{
+			diagnostics.Add(new SourceModelDiagnostic(
+				"SkinRefIndexOutOfRange",
+				$"材质预设表里有 {outOfRange} 个槽指向不存在的材质名（共 {materials.Count} 个），这些槽按「无材质」处理。"));
+		}
+
+		return (skinRefCount, families);
 	}
 
 	/// <summary>

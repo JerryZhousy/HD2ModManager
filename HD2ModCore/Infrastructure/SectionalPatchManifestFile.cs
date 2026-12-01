@@ -142,10 +142,24 @@ public static class SectionalPatchManifestFile
 				: previous.Patches
 					.Where(entry => string.Equals(entry.SourceName, sourceName, StringComparison.OrdinalIgnoreCase))
 					.ToArray();
-			var carried = sameSource.FirstOrDefault(entry => entry.PatchIndex == patchIndex)
-				?? (sameSource.Length == 1 ? sameSource[0] : null)
-				?? sameSource.FirstOrDefault(entry => entry.Role == role)
-				?? previous?.Patches.FirstOrDefault(entry => entry.PatchIndex == patchIndex);
+
+			// ⚠️ **来源的材质 patch 数量变了，就一个字段都不继承。**
+			//
+			// 实测 2026-11-28：一个材质包从"1 份材质 patch"变成"1 份基底 + 9 份预设"之后，
+			// 按序号继承把旧那行的名字（"模型内置材质"）接到了新的第 1 份上，于是 10 行全叫
+			// 模型内置材质 —— 用户看到的就是这个。序号在两种形状之间**没有对应关系**，
+			// 硬按序号认领等于把名字接到别的 patch 上，比丢掉名字更糟。
+			var previousMaterialPatches = sameSource.Count(entry => entry.Role == SectionalPatchRole.Material);
+			var shapeChanged = matched is { MatchedMaterial: true }
+				&& previous is not null
+				&& previousMaterialPatches != matched.Patch.MaterialPatchCount;
+
+			var carried = shapeChanged
+				? null
+				: sameSource.FirstOrDefault(entry => entry.PatchIndex == patchIndex)
+					?? (sameSource.Length == 1 ? sameSource[0] : null)
+					?? sameSource.FirstOrDefault(entry => entry.Role == role)
+					?? previous?.Patches.FirstOrDefault(entry => entry.PatchIndex == patchIndex);
 			entries.Add(new SectionalPatchGroupEntry(
 				patchIndex,
 				archiveHex16,
@@ -157,9 +171,14 @@ public static class SectionalPatchManifestFile
 				OptionName: optionNameByPatchFileName?.GetValueOrDefault(name)
 					?? carried?.OptionName
 					?? DefaultOptionName(matched),
-				UnitCount: matched?.Patch.UnitCount,
-				MaterialCount: matched?.Patch.MaterialCount,
-				TextureCount: matched?.Patch.TextureCount,
+				// 报告只给"这个来源一共出了多少"，不给"这一份 patch 有多少"。材质预设的变体
+				// 若照抄整批的数字（实测一份材质包 68 个材质），那 4 行会各说"68 个材质" —— 是在骗人。
+				// 所以变体一律留空：不知道就说不知道。
+				// 同一个来源出了 unit + 材质两份时同理：unit 行不该带"1 个材质"，
+				// 材质行也不该带"7 个 unit"（实测 2026-11-28 的 milfy 就是那样）。
+				UnitCount: matched is { MatchedUnit: true } ? matched.Patch.UnitCount : null,
+				MaterialCount: Known(matched) ? matched!.Patch.MaterialCount : null,
+				TextureCount: Known(matched) ? matched!.Patch.TextureCount : null,
 				// 用户写的那几项跨重建保留：它们是用户输入，不该因为重转一次就没了。
 				Order: carried?.Order,
 				Notes: carried?.Notes,
@@ -167,8 +186,42 @@ public static class SectionalPatchManifestFile
 		}
 
 		entries.Sort((left, right) => left.PatchIndex.CompareTo(right.PatchIndex));
+		MarkRequiredMaterialBase(entries);
 		return new SectionalPatchManifestDocument(
 			SectionalPatchManifest.CurrentSchema, generatedUtc, entries);
+	}
+
+	/// <summary>
+	/// 把"材质预设的基底"标成必装：同一来源出了多个材质 patch 时，**编号最小的那份**是基底。
+	/// <para>
+	/// 这个约定不是猜的，它来自转换器的写出顺序（<c>VpkPatchAssembler.ShiftPatchIndex</c>：
+	/// 基底沿用调用方给的名字，其余按族顺序把 patch 序号加 k）。判据只能放在这里 ——
+	/// 报告里两个来源的字段是分开的，只有"同源多条 + 序号最小"才是可判定的。
+	/// </para>
+	/// <para>来源名缺失（报告缺失）时一律不标：宁可让用户自己发现少了部件，也不要凭序号乱锁。</para>
+	/// </summary>
+	private static void MarkRequiredMaterialBase(List<SectionalPatchGroupEntry> entries)
+	{
+		var required = new HashSet<int>();
+		foreach (var group in entries
+			.Where(entry => entry.Role == SectionalPatchRole.Material
+				&& !string.IsNullOrWhiteSpace(entry.SourceName))
+			.GroupBy(entry => entry.SourceName!, StringComparer.OrdinalIgnoreCase))
+		{
+			if (group.Count() < 2)
+				continue;
+			required.Add(group.Min(entry => entry.PatchIndex));
+		}
+
+		if (required.Count == 0)
+			return;
+
+		for (var index = 0; index < entries.Count; index++)
+		{
+			if (entries[index].Required || !required.Contains(entries[index].PatchIndex))
+				continue;
+			entries[index] = entries[index] with { Required = true };
+		}
 	}
 
 	/// <summary>写一份清单；写不出来只返回错误文本，调用方决定要不要记日志。</summary>
@@ -252,8 +305,24 @@ public static class SectionalPatchManifestFile
 	}
 
 	/// <param name="MatchedUnit">命中报告的 <c>unitPatch</c> 字段。</param>
-	/// <param name="MatchedMaterial">命中报告的 <c>materialPatch</c> 字段。</param>
-	private sealed record MatchResult(VpkConversionPatchSummary Patch, bool MatchedUnit, bool MatchedMaterial);
+	/// <param name="MatchedMaterial">命中报告的某个材质 patch（含材质预设的变体）。</param>
+	/// <param name="MaterialOrdinal">
+	/// 命中 <c>materialPatches</c> 里的第几项（<c>-1</c> = 不是材质）。
+	/// 用它取预设名与"这是不是基底"。
+	/// </param>
+	private sealed record MatchResult(
+		VpkConversionPatchSummary Patch,
+		bool MatchedUnit,
+		bool MatchedMaterial,
+		int MaterialOrdinal = -1)
+	{
+		/// <summary>命中 <c>materialPatch</c> 那个字段的那一份 —— 报告里只有它带统计数字。</summary>
+		public bool IsPrimaryMaterial => MaterialOrdinal >= 0
+			&& string.Equals(
+				Patch.AllMaterialPatches.ElementAtOrDefault(MaterialOrdinal),
+				Patch.MaterialPatch,
+				StringComparison.OrdinalIgnoreCase);
+	}
 
 	/// <summary>1.5.x 写的来源名键。字段已泛化成 <c>sourceName</c>，老库仍要照读。</summary>
 	private const string LegacySourceNameProperty = "sourceVpkName";
@@ -324,6 +393,18 @@ public static class SectionalPatchManifestFile
 	}
 
 	/// <summary>
+	/// 这个 patch 的材质/贴图数字可不可信。
+	/// <para>
+	/// 报告给的是**整个来源**的合计（实测一份材质包 100 个材质/37 张贴图）。来源只出一份材质 patch 时
+	/// 那就是它的数字；出了多份（材质预设）时谁也摊不到 —— 把它写到基底那行会变成"默认配色 90 个材质"，
+	/// 而那个 patch 里其实只有 10 个。不知道就说不知道。
+	/// </para>
+	/// </summary>
+	private static bool Known(MatchResult? matched)
+		=> matched is not null
+			&& (!matched.MatchedMaterial || (matched.IsPrimaryMaterial && matched.Patch.MaterialPatchCount <= 1));
+
+	/// <summary>
 	/// 材质选项的默认名字：**模型自己那次转换**产出的材质叫「模型内置材质」，
 	/// 别人的材质包产出的就叫那个 VPK 的名字。
 	/// <para>
@@ -340,6 +421,25 @@ public static class SectionalPatchManifestFile
 			|| string.Equals(kind, "model", StringComparison.OrdinalIgnoreCase))
 			return SectionalPatchManifest.BuiltInMaterialOptionName;
 
+		// 材质预设的变体：用**预设名**（派生自包内目录，如 white / blue）。
+		// 全都叫 VPK 名的话，界面上 4 行一模一样，用户分不出哪一行是哪个配色 ——
+		// 而这 4 行恰恰是唯一需要被区分的一组。
+		if (!matched.IsPrimaryMaterial)
+		{
+			var names = matched.Patch.MaterialPresetNames;
+			if (names is not null
+				&& matched.MaterialOrdinal >= 0
+				&& matched.MaterialOrdinal < names.Count
+				&& !string.IsNullOrWhiteSpace(names[matched.MaterialOrdinal]))
+				return names[matched.MaterialOrdinal];
+			return $"预设 {matched.MaterialOrdinal}";
+		}
+
+		// 材质预设的基底：它在"一串配色"里就是默认那一套。用 VPK 名（实测长这样：
+		// "樱羽艾玛—魔法少女的魔女裁判战术 for 材质"）当选项名，玩家在列表里根本看不出这条是"原始配色"。
+		if (matched.IsPrimaryMaterial && matched.Patch.MaterialPatchCount > 1)
+			return "默认配色";
+
 		var name = matched.Patch.Name;
 		return string.IsNullOrWhiteSpace(name)
 			? SectionalPatchManifest.BuiltInMaterialOptionName
@@ -352,9 +452,18 @@ public static class SectionalPatchManifestFile
 		foreach (var patch in report.Patches)
 		{
 			var unit = string.Equals(patch.UnitPatch, patchFileName, StringComparison.OrdinalIgnoreCase);
-			var material = string.Equals(patch.MaterialPatch, patchFileName, StringComparison.OrdinalIgnoreCase);
-			if (unit || material) return new MatchResult(patch, unit, material);
+			if (unit) return new MatchResult(patch, true, false);
+
+			// 材质预设：一个来源可以出多个材质 patch，逐个比。`materialPatch` 只是其中一份
+			// （旧报告里就是唯一那份），只比它会让其余变体既没有来源、也没有名字。
+			var materials = patch.AllMaterialPatches;
+			for (var ordinal = 0; ordinal < materials.Count; ordinal++)
+			{
+				if (string.Equals(materials[ordinal], patchFileName, StringComparison.OrdinalIgnoreCase))
+					return new MatchResult(patch, false, true, ordinal);
+			}
 		}
+
 		return null;
 	}
 

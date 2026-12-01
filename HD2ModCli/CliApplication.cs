@@ -2918,6 +2918,13 @@ public static class CliApplication
 			return exitCode;
 		}
 
+		if (command.Length >= 2 && command[0] == "vpk" && command[1] == "presets")
+		{
+			// 只读诊断：这个包里到底有几套材质（mdl 的 skin family 表），每套换哪几个槽位。
+			// 与"产物"无关，所以不碰输出目录、不需要 game-data。
+			return CliVpkPresets.Run(invocation);
+		}
+
 		if (command.Length >= 2 && command[0] == "vpk" && command[1] == "rekey")
 		{
 			// 把 vpk2patch 产出的 7 个 Unit 换到某件护甲自己的 Unit 键上，
@@ -3889,6 +3896,44 @@ public static class CliApplication
 	}
 
 	/// <summary>
+	/// 这个材质 VPK 要出几套材质预设 —— 判据来自**队列里那个模型**的 skin family 表。
+	/// <para>
+	/// <b>为什么必须借模型。</b>材质包里没有 <c>.mdl</c>，而"这个包有几套配色"的答案写在模型的
+	/// <c>numskinfamilies</c> / <c>skinindex</c> 里。管理器按「模型主体 + 它的材质包」分组转换，
+	/// 所以队列里正好有一个模型（见 <c>VpkImportPlanner.BuildModelGroups</c>）。
+	/// </para>
+	/// <para>
+	/// 拿不到模型时返回 <c>null</c> ⇒ 退回"一个 VPK 一个材质 patch"（老行为）。
+	/// 那是**正确**的降级而不是妥协：没有族表就没有依据说这个包有几套。
+	/// </para>
+	/// </summary>
+	private static IReadOnlyList<MaterialPreset>? ResolveMaterialPresets(
+		RetargetInputs? model,
+		SourceMaterialSource materialSource)
+	{
+		if (model is null || model.Model.MaterialPaths.Count == 0)
+			return null;
+
+		// 只处理**几何真正用到**的槽位：实测樱羽艾玛 40 个槽里只用前 17 个，
+		// 表尾那 23 个是作者把变体材质当填充项列进去的产物。不筛掉的话每套预设都白背它们。
+		var usedSlots = model.Geometry.Triangles
+			.Select(triangle => triangle.MaterialIndex)
+			.Where(index => index >= 0)
+			.Distinct()
+			.ToArray();
+		if (usedSlots.Length == 0)
+			return null;
+
+		var presets = MaterialPresetPlan.Describe(
+			model.Model,
+			usedSlots,
+			// 预设名从包内目录派生（实测 → blue / white / orange）。查不到就交给"预设 N"。
+			name => materialSource.TryGetVmtSource(name, out _, out var entryPath) ? entryPath : null);
+
+		return presets.Count > 1 ? presets : null;
+	}
+
+	/// <summary>
 	/// 把一个 VPK 忠实地翻译成一个 patch。
 	/// <para>
 	/// <b>输出范围由 <paramref name="scopedMaterials"/> 决定</b>：给了就只写<b>这个 VPK 自己的</b>
@@ -4018,12 +4063,17 @@ public static class CliApplication
 		// ── 材质 / 贴图包：不出 Unit，只出这个 VPK 自己的材质与贴图 ──
 		if (!isModel)
 		{
+			// 材质预设：这个材质 VPK 服务的是队列里那个模型，它声明了几套配色由**模型的 skin family 表**决定。
+			// 只有材质包、没有模型时给 null ⇒ 与以前一样，一个 VPK 一个材质 patch。
+			var presets = ResolveMaterialPresets(matcapModel, materialSource);
+
 			var materialPackage = await new VpkPatchAssembler().AssembleAsync(
 				[], null, null, null, headerTemplate, outputDirectory, null, string.Empty,
 				cancellationToken: cancellationToken,
 				materialConverter: materialConverter,
 				materialPackFileName: $"{ArmorArchiveHex}.patch_0",
 				materialScope: scope,
+				materialPresets: presets,
 				noDrawPolicy: ResolveNoDrawPolicy(options),
 				idNamespace: ResolveIdNamespace(options),
 				mergeHeadIntoTorso: MergeHeadIntoArmour(invocation.Options),
@@ -4152,6 +4202,10 @@ public static class CliApplication
 		// 就不再是结论（部位是有的，只是没长在固定 bodypart 里），留着会让通知里出现
 		// 六条自相矛盾的告警。
 		var segmentationNotes = new List<string>();
+		// bodygroup 变体 → section 分段。只有 merge 那条路会给（其它模式把每个部件当独立 Unit，
+		// 变体天然分开，不需要按段再分一次）。
+		IReadOnlyDictionary<int, int>? variantByTriangle = null;
+		IReadOnlySet<int>? defaultOffVariants = null;
 		if (string.IsNullOrWhiteSpace(wanted) || wanted.Equals("merge", StringComparison.OrdinalIgnoreCase))
 		{
 			// 传 `split.VertexRegions`：按**三角形**归位，而不是整组取主导区域。
@@ -4162,6 +4216,8 @@ public static class CliApplication
 			segmentationNotes.AddRange(merged.Notes);
 			selected = merged.Groups;
 			bodyGroupSwitchCandidates = merged.KeptComponents;
+			variantByTriangle = merged.VariantByTriangle;
+			defaultOffVariants = merged.DefaultOffVariants;
 		}
 		else if (wanted.Equals("none", StringComparison.OrdinalIgnoreCase))
 		{
@@ -4277,6 +4333,9 @@ public static class CliApplication
 			cutoutGeometryMaterials: ResolveCutoutGeometryMaterials(options),
 			idNamespace: ResolveIdNamespace(options),
 			mergeHeadIntoTorso: MergeHeadIntoArmour(invocation.Options),
+			// bodygroup 变体：让同一个材质下的不同变体各成一段，并把非默认变体标成"默认关"。
+			variantByTriangle: variantByTriangle,
+			defaultOffVariants: defaultOffVariants,
 				onProgress: ReportAssembleProgress).ConfigureAwait(false);
 
 		if (segmentationNotes.Count != 0)
@@ -4317,7 +4376,10 @@ public static class CliApplication
 								source.MaterialName,
 								source.MaterialId == 0
 									? string.Empty
-									: "0x" + source.MaterialId.ToString("x16", System.Globalization.CultureInfo.InvariantCulture)))
+									: "0x" + source.MaterialId.ToString("x16", System.Globalization.CultureInfo.InvariantCulture))
+							{
+								DefaultDisabled = source.DefaultDisabled,
+							})
 							.ToArray(),
 						StringComparer.OrdinalIgnoreCase);
 
@@ -4669,6 +4731,18 @@ public static class CliApplication
 			modelName = string.IsNullOrEmpty(outcome.ModelName) ? null : outcome.ModelName,
 			unitPatch = package.TocPath is null ? null : Path.GetFileName(package.TocPath),
 			materialPatch = package.MaterialPackPath is null ? null : Path.GetFileName(package.MaterialPackPath),
+			// 材质预设：一个预设一个 patch。第一项是**基底**（装全部槽位），其余只装本族换掉的槽。
+			// `materialPatch` 仍然只给第一个 —— 旧读方（含 `patches.json` 的旧解析）不必改。
+			materialPatches = package.MaterialPackPaths.Select(Path.GetFileName).ToArray(),
+			// 与 `materialPatches` 一一对应的预设名（派生自包内目录，如 white）。派生不出来就是空串，
+			// 界面据此显示"预设 N"。要给的是**每一份 patch 一行名字**，所以按预设下标分组再取名。
+			materialPresetNames = package.Materials
+				.Where(item => item.PresetIndex is not null)
+				.GroupBy(item => item.PresetIndex!.Value)
+				.OrderBy(group => group.Key)
+				.Select(group => group.Select(item => item.PresetName)
+					.FirstOrDefault(name => !string.IsNullOrWhiteSpace(name)) ?? string.Empty)
+				.ToArray(),
 			units = package.Units.Count,
 			materials = package.MaterialCount,
 			textures = package.TextureCount,
@@ -4728,6 +4802,9 @@ public static class CliApplication
 				// 没有这一列，逐行核对时占位行和真实落地行长得一模一样。
 				placeholder = item.Placeholder,
 				mergedInto = item.MergedIntoSourceIndex,
+				// 材质预设：这一行属于哪一套（null = 这次转换没有预设）。
+				preset = item.PresetIndex,
+				presetName = item.PresetName,
 			}),
 			// 逐贴图：`emitted=false` 的那条必须带理由，否则"少了一张"只能人肉比对
 			textureDetails = package.Textures.Select(item => new
@@ -4793,11 +4870,30 @@ public static class CliApplication
 			var package = outcome.Package;
 			var patch = package.TocPath is not null
 				? Path.GetFileName(package.TocPath)
-				: package.MaterialPackPath is not null ? Path.GetFileName(package.MaterialPackPath) : "（未写出）";
+				: package.MaterialPackPaths.Count == 0
+					? "（未写出）"
+					: string.Join(" + ", package.MaterialPackPaths.Select(Path.GetFileName));
 			var kind = outcome.Kind == "model" ? "模型" : "材质";
 			lines.Add($"  {kind}  {Path.GetFileName(outcome.VpkPath)}");
 			lines.Add($"        → {Path.GetFileName(outcome.OutputDirectory)}/{patch}"
 				+ $"   unit={package.Units.Count}  材质={package.MaterialCount}  贴图={package.TextureCount}");
+
+			// 材质预设：一个预设一个 patch（第 0 个是基底）。**必须点名**，否则用户不知道
+			// 那几个多出来的 patch 是什么，也不知道基底不能关。
+			if (package.MaterialPackPaths.Count > 1)
+			{
+				lines.Add($"        → {package.MaterialPackPaths.Count} 个材质 patch（一个预设一个；"
+					+ "第 0 个是基底，装全部槽位，**必须一直启用**）");
+				foreach (var preset in package.Materials
+					.Where(item => item.PresetIndex is not null)
+					.GroupBy(item => item.PresetIndex!.Value)
+					.OrderBy(group => group.Key))
+				{
+					var presetName = preset.Select(item => item.PresetName).FirstOrDefault(name => !string.IsNullOrWhiteSpace(name));
+					var label = presetName is null ? $"预设 {preset.Key}" : $"预设 {preset.Key}（{presetName}）";
+					lines.Add($"          {label}：{preset.Select(item => item.MaterialId).Distinct().Count()} 个材质");
+				}
+			}
 
 			if (outcome.Kind == "model")
 			{
@@ -9094,6 +9190,12 @@ Unit 数据视图（只读；直接解析 Patch 内的 Unit 网格与骨骼，�
 	  hd2mod context export --library <Mod库目录> --output context.json
 	  hd2mod source inspect <VPK文件> [<模型名片段>] [--output source-model-report.json] [--overwrite] --json
 	  hd2mod source retarget <VPK文件> [<模型名片段>] --avatar-toc <avatar Unit TocData> [--bone-hash <hash→名字表>] --output <输出目录> [--overwrite] --json
+	  hd2mod vpk presets <VPK文件> [<VPK文件> ...] --json
+	    只读诊断：列出每个模型有几套**材质预设**（mdl 的 skin family 表 = m_nSkin），
+	    每套换了哪些槽位、来源材质在不在这次给的包里。**不产物、不改文件。**
+	    L4N 生态里作者会把多套配色打进**同一个材质 VPK**，靠这张表切换；
+	    这个命令就是用来确认"这个包到底有几套、缺哪几个"的。
+	    要连材质包一起指过来，才核对得了来源是否存在。
 	  hd2mod vpk rekey <Mod GUID 或前缀> [--archive-id <护甲归档>[,<头盔归档>]] [--disabled <unit:1,2;…>] [--head-merge on|off] --manager-root <管理器目录> --library <Mod库目录> --game-data <游戏data目录> --json
 	    把 vpk2patch 产出的 Unit 换到某件护甲自己的 Unit 键上，其余件用隐藏 Unit 顶掉；产物写进 Overwrite/（来源不动）。
 	    --head-merge off（默认）
